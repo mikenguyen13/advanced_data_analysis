@@ -2,6 +2,8 @@
 -- with your AI assistant" box of growth/ai-box.lua (see
 -- research-methods-mcp/docs/BOOK-EXPERIMENTS.md):
 --
+--   - "Related in other books" (growth experiment E9): the chapters listed in
+--     growth/related-books.lua, at most three links each, plain URLs (no UTM tags).
 --   - "Cite this section" (growth experiment E7): APA and BibTeX for the book, with the
 --     chapter title and URL. Every page except the references page; the home page cites
 --     the book itself.
@@ -122,6 +124,29 @@ local function cite_box(path, title)
   }, "\n")
 end
 
+local RELATED = dofile(pandoc.path.join({
+  pandoc.path.directory(PANDOC_SCRIPT_FILE), "related-books.lua",
+}))
+
+local function related_box(path)
+  local links = RELATED[path]
+  if links == nil or #links == 0 then
+    return nil
+  end
+  local items = {}
+  for i = 1, math.min(#links, 3) do
+    local l = links[i]
+    table.insert(items, '<li><a href="' .. html_escape(l.url) .. '">' .. html_escape(l.title)
+      .. '</a> <span class="ada-related-book">(' .. html_escape(l.book) .. ')</span></li>')
+  end
+  return table.concat({
+    '<div class="ada-extras-box ada-related-box" role="note" aria-label="Related in other books">',
+    '<p class="ada-extras-title">Related in other books</p>',
+    '<ul>' .. table.concat(items) .. '</ul>',
+    '</div>',
+  }, "\n")
+end
+
 -- citeproc appends a chapter's reference list after the last block unless the page
 -- already holds a #refs div; give it one first, so the boxes come after the references
 -- (growth/ai-box.lua then finds it and adds no second one).
@@ -137,6 +162,10 @@ function Pandoc(doc)
   if not quarto.doc.is_format("html") then return nil end
   local path = page_path()
   local parts = {}
+  local related = related_box(path)
+  if related then
+    table.insert(parts, related)
+  end
   if path ~= REFERENCES_PAGE then
     table.insert(parts, cite_box(path, chapter_title(doc) or BOOK_TITLE))
   end

@@ -383,6 +383,104 @@ big <- dbGetQuery(con, "
 dbDisconnect(con, shutdown = TRUE)
 ```
 
+## Plotting Inside the Engine with ggsql {#sec-duckdb-arrow-ggsql}
+
+Every pipeline so far ends the same way. The engine filters and aggregates, `collect()` hands a small table to R, and a plotting library such as ggplot2 draws it. That last step quietly breaks the "materialize late" rule whenever the chart itself needs a statistic. A histogram needs counts per bin and a bar chart of means needs a group-by. If you `collect()` the raw rows so that ggplot2 can compute those summaries, you pull the full column into R only to reduce it to a few dozen numbers.
+
+ggsql, a grammar-of-graphics extension to SQL from Posit, closes that gap. A ggsql query is an ordinary SQL query followed by a `VISUALISE` clause that maps columns to aesthetics and one or more `DRAW` clauses that add layers. It is the layered grammar ggplot2 uses, written as SQL clauses. The part that matters for this chapter is where the statistics run. ggsql compiles each layer's stat (binning, counting, averaging) into SQL and sends it to the database, so only the summary rows leave the engine.
+
+The saving follows the same bookkeeping as the scan cost above. A histogram over $N$ filtered rows with $B$ bins and $G$ fill groups returns
+
+$$
+N \ \text{values under collect-then-plot}, \qquad \text{at most } G \cdot B \ \text{rows under ggsql},
+$$
+
+and each of those rows holds only a group label, two bin edges, and a count. With $N = 10^8$, $B = 40$, and $G = 2$, that is the difference between shipping hundreds of megabytes and shipping a few kilobytes.
+
+::: {.callout-tip title="Intuition"}
+ggplot2 asks the database for the ingredients and cooks in R. ggsql sends the recipe to the database and asks only for the finished dish.
+:::
+
+The example below simulates one million transactions shaped like the `sales` table used throughout the chapter, registers them in ggsql's built-in in-memory DuckDB reader, and draws a histogram of log order size by channel. The `SELECT` part filters and transforms. The `VISUALISE`, `DRAW`, and `LABEL` parts declare the chart. As with the other package code in this chapter it is not evaluated when the book is built. @fig-duckdb-arrow-ggsql-hist shows its output from ggsql 0.5.2.
+
+```{r ggsql-histogram, eval=FALSE}
+library(ggsql)
+
+set.seed(101)
+n <- 1e6
+sales <- data.frame(
+  year    = sample(2019:2024, n, replace = TRUE),
+  region  = sample(c("North", "South", "East", "West"), n, replace = TRUE),
+  channel = sample(c("online", "store"), n, replace = TRUE, prob = c(0.6, 0.4))
+)
+sales$amount <- round(rlnorm(n, meanlog = 3.5 + 0.3 * (sales$channel == "store"),
+                             sdlog = 0.6), 2)
+
+# An in-memory DuckDB engine owned by ggsql. Use duckdb_reader("file.duckdb")
+# to point at an existing database file instead.
+reader <- duckdb_reader()
+ggsql_register(reader, sales, "sales")
+
+hist_query <- "
+  SELECT channel, LOG10(amount) AS log_amount
+  FROM sales
+  WHERE year >= 2022
+  VISUALISE log_amount AS x, channel AS fill
+  DRAW histogram
+    SETTING bins => 40, position => 'identity', opacity => 0.6
+  LABEL x => 'log10(order amount)', y => 'Orders', fill => 'Channel'
+"
+spec <- ggsql_execute(reader, hist_query)
+
+nrow(ggsql_layer_data(spec, 1L))  # 72 summary rows (empty bins dropped)
+ggsql_save(spec, "sales-histogram.png", width = 700, height = 420, dpi = 192)
+```
+
+![Histogram of log order amount by channel for about 500,000 orders from 2022 onward, drawn by ggsql. DuckDB computed the 40 bins per channel, and only 72 summary rows came back to draw.](images/ggsql-sales-histogram.png){#fig-duckdb-arrow-ggsql-hist width="85%"}
+
+You do not have to take the pushdown on faith. `custom_reader()` lets you supply the function that runs each SQL statement, so a thin wrapper around the DuckDB reader can log every statement ggsql issues and how many rows each one returns.
+
+```{r ggsql-trace, eval=FALSE}
+inner <- duckdb_reader()
+ggsql_register(inner, sales, "sales")
+
+trace <- list()
+traced <- custom_reader(
+  execute_sql = function(sql) {
+    out <- ggsql_execute_sql(inner, sql)
+    trace[[length(trace) + 1]] <<- list(sql = sql, rows = NROW(out))
+    out
+  },
+  register   = function(df, name, replace) ggsql_register(inner, df, name, replace),
+  unregister = function(name) ggsql_unregister(inner, name)
+)
+
+spec <- ggsql_execute(traced, hist_query)
+vapply(trace, `[[`, integer(1), "rows")
+```
+
+For the histogram, ggsql 0.5.2 issues six statements. It drops and recreates a temporary table holding the `SELECT` result inside DuckDB (0 rows returned), reads one row to learn the schema, runs two `MIN`/`MAX` queries to fix the scales and the bin range (2 rows and 1 row), and finally sends one query whose `__binned__` common table expression assigns each value to a bin and counts per bin and channel (72 rows). The roughly 500,000 filtered values never leave DuckDB.
+
+Aggregating layers work the same way. A dodged bar chart of mean order size by region and channel needs no `GROUP BY` in your own SQL, because the `aggregate` setting tells the layer to compute the means in the engine. The trace for this query ends in a single `AVG(...)` statement that returns 8 rows, one per region and channel.
+
+```{r ggsql-bar, eval=FALSE}
+ggsql_execute(reader, "
+  VISUALISE FROM sales
+  DRAW bar
+    MAPPING region AS x, amount AS y, channel AS fill
+    SETTING aggregate => 'mean', position => 'dodge'
+  LABEL x => 'Region', y => 'Mean order amount', fill => 'Channel'
+")
+```
+
+The same queries also run as code blocks rather than strings. Loading `library(ggsql)` in a Quarto or R Markdown document registers a `{ggsql}` knitr engine, and a block can name an R data frame with the `r:` prefix (`FROM r:sales`), which registers it in the engine's DuckDB session for you. A `connection` chunk option such as `duckdb://` or an ODBC or Snowflake string points the block at another database. A separate Jupyter kernel offers the same blocks to analysts who work in SQL rather than R.
+
+::: {.callout-warning}
+ggsql is young. The project announced an alpha in April 2026 and a beta with version 0.5.0 in September 2026, and the syntax still moves between releases. The website documents a `TITLE` clause for axis and plot titles, for example, but the 0.5.2 R package rejects it and accepts `LABEL`. There is no theming system yet, so publication figures that need fine typographic control still belong in ggplot2. Pin the version in any project that must re-render. Where CRAN has no prebuilt binary for your R version, installing from source compiles a Rust library with an embedded DuckDB, which needs a Rust toolchain (rustc 1.86 or later) and a long build.
+:::
+
+A reasonable division of labor follows. Use ggsql for exploratory charts over data that should stay in the engine, and `collect()` a small, already-aggregated table into ggplot2 when you need a polished figure.
+
 ## Practical Guidance, Pitfalls, and When to Use It
 
 Knowing the mechanism is half the job; the other half is judgment about when it pays off and what tends to go wrong. This section collects that judgment.
@@ -428,4 +526,6 @@ To recap the chapter in one breath: columnar layout lets a scan read only the co
 - Raasveldt, M., and Muhleisen, H. (2020). Data management for data science: Towards embedded analytics. *CIDR*. Motivation for running the engine inside the analyst's process.
 - The Apache Arrow project (2016, ongoing). *Apache Arrow columnar format specification*. apache.org/arrow. The in-memory layout and zero-copy interchange contract.
 - Vohra, D. (2016). Apache Parquet. In *Practical Hadoop Ecosystem*. Apress. Background on the on-disk columnar format and its row-group statistics.
+- Pedersen, T. L., Stagg, G., and van den Brand, T. (2026). *ggsql: Grammar of graphics for SQL*. R package version 0.5.2. Posit. https://ggsql.org. Reference for the `VISUALISE` and `DRAW` syntax and the R and Jupyter interfaces.
+- Wilkinson, L. (2005). *The Grammar of Graphics*, 2nd ed. Springer. The layered grammar that both ggplot2 and ggsql implement.
 - Wickham, H., Cetinkaya-Rundel, M., and Grolemund, G. (2023). *R for Data Science*, 2nd ed. O'Reilly. Practical Arrow and DuckDB usage from R through dplyr (the "Arrow" and "Databases" chapters).
